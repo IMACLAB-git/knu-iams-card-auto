@@ -343,42 +343,111 @@ class IAMSAutomation:
             pass
         time.sleep(1.0)
 
-        # 날짜+금액으로 매칭
-        clicked = page.evaluate(f"""
-            () => {{
-                const grid = document.getElementById('mf_tac_layout_contents_MRG0201_body_grd_list_body_tbody');
-                if (!grid) return false;
-                const rows = grid.querySelectorAll('tr[data-tr-id]:not([style*="display: none"])');
-                const amountStr = '{amount_str}';
-                const dateStr = '{purchase_date}';
+        # 가상 스크롤 전체 수집: 마우스 휠로 스크롤하며 매칭
+        GRID_ID = 'mf_tac_layout_contents_MRG0201_body_grd_list_body_tbody'
 
-                for (let i = 0; i < rows.length; i++) {{
-                    const amtCell  = rows[i].querySelector('td[col_id="PUCHAS_AMT"] nobr');
-                    const dateCell = rows[i].querySelector('td[col_id="CONFM_DE"] nobr');
-                    if (amtCell && amtCell.innerText.trim() === amountStr &&
-                        dateCell && dateCell.innerText.trim() === dateStr) {{
-                        amtCell.parentElement.click();
-                        return true;
+        def _read_and_match() -> bool:
+            """현재 보이는 행에서 날짜+금액 매칭 시도. 성공 시 True."""
+            return page.evaluate(f"""
+                () => {{
+                    const grid = document.getElementById('{GRID_ID}');
+                    if (!grid) return false;
+                    const rows = grid.querySelectorAll('tr[data-tr-id]:not([style*="display: none"])');
+                    for (const row of rows) {{
+                        const amtCell  = row.querySelector('td[col_id="PUCHAS_AMT"] nobr');
+                        const dateCell = row.querySelector('td[col_id="CONFM_DE"] nobr');
+                        if (amtCell && amtCell.innerText.trim() === '{amount_str}' &&
+                            dateCell && dateCell.innerText.trim() === '{purchase_date}') {{
+                            amtCell.parentElement.click();
+                            return true;
+                        }}
                     }}
+                    return false;
                 }}
-                return false;
-            }}
-        """)
+            """)
+
+        # 그리드 중앙 좌표 계산
+        bbox = page.locator(f'#{GRID_ID}').bounding_box()
+        if not bbox:
+            bbox = {"x": 600, "y": 400, "width": 800, "height": 200}
+        cx = bbox["x"] + bbox["width"] / 2
+        cy = bbox["y"] + bbox["height"] / 2
+
+        # 맨 위로 리셋 (Home 키)
+        page.mouse.move(cx, cy)
+        page.mouse.wheel(0, -99999)
+        time.sleep(0.8)
+
+        clicked = False
+        seen_first_ids: set = set()
+        scroll_count = 0
+        max_scrolls = 60  # 최대 60회 (행당 ~40px, 300px씩 → 약 450행까지)
+
+        while scroll_count < max_scrolls:
+            # 현재 배치에서 매칭 시도
+            if _read_and_match():
+                clicked = True
+                break
+
+            # 현재 보이는 행 ID 수집 (루프 종료 판단용)
+            cur_ids = set(page.evaluate(f"""
+                () => {{
+                    const rows = document.querySelectorAll('#{GRID_ID} tr[data-tr-id]:not([style*="display: none"])');
+                    return Array.from(rows).map(r => r.getAttribute('data-tr-id'));
+                }}
+            """))
+
+            if scroll_count == 0:
+                seen_first_ids = cur_ids
+
+            # 아래로 스크롤
+            page.mouse.move(cx, cy)
+            page.mouse.wheel(0, 300)
+            time.sleep(0.25)
+            scroll_count += 1
+
+            # 새 행이 나타났는지 확인 (가상 스크롤 끝 감지)
+            new_ids = set(page.evaluate(f"""
+                () => {{
+                    const rows = document.querySelectorAll('#{GRID_ID} tr[data-tr-id]:not([style*="display: none"])');
+                    return Array.from(rows).map(r => r.getAttribute('data-tr-id'));
+                }}
+            """))
+            if new_ids == cur_ids and scroll_count > 5:
+                # 더 이상 새 행 없음 → 끝
+                break
 
         if not clicked:
-            actual = page.evaluate("""
-                () => {
-                    const grid = document.getElementById('mf_tac_layout_contents_MRG0201_body_grd_list_body_tbody');
-                    if (!grid) return ['grid not found'];
-                    const rows = grid.querySelectorAll('tr[data-tr-id]:not([style*="display: none"])');
-                    return Array.from(rows).map(r => {
-                        const amt = r.querySelector('td[col_id="PUCHAS_AMT"] nobr');
-                        const dt  = r.querySelector('td[col_id="CONFM_DE"] nobr');
-                        return amt ? `${dt ? dt.innerText.trim() : '?'} / ${amt.innerText.trim()}` : null;
-                    }).filter(v => v);
-                }
-            """)
-            raise Exception(f"매칭 행 없음: {purchase_date} / {amount_str}\n  실제 목록: {actual}")
+            # 에러 진단: 전체 목록 수집 (맨 위부터 다시 휠 스크롤)
+            page.mouse.wheel(0, -99999)
+            time.sleep(0.8)
+            all_actual = []
+            seen_diag: set = set()
+            for _ in range(max_scrolls):
+                batch = page.evaluate(f"""
+                    () => {{
+                        const rows = document.querySelectorAll('#{GRID_ID} tr[data-tr-id]:not([style*="display: none"])');
+                        return Array.from(rows).map(r => {{
+                            const amt  = r.querySelector('td[col_id="PUCHAS_AMT"] nobr');
+                            const dt   = r.querySelector('td[col_id="CONFM_DE"] nobr');
+                            const trId = r.getAttribute('data-tr-id');
+                            return {{id: trId, text: amt ? `${{dt ? dt.innerText.trim() : '?'}} / ${{amt.innerText.trim()}}` : null}};
+                        }}).filter(v => v.text);
+                    }}
+                """)
+                new_any = False
+                for item in batch:
+                    if item["id"] not in seen_diag:
+                        seen_diag.add(item["id"])
+                        all_actual.append(item["text"])
+                        new_any = True
+                if not new_any:
+                    break
+                page.mouse.move(cx, cy)
+                page.mouse.wheel(0, 300)
+                time.sleep(0.25)
+
+            raise Exception(f"매칭 행 없음: {purchase_date} / {amount_str}\n  전체 목록({len(all_actual)}건): {all_actual}")
 
         print(f"  → 매칭: {purchase_date} / {amount_str}")
         time.sleep(0.5)
