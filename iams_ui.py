@@ -4,6 +4,7 @@ IAMS 카드사용 자동등록 - PyQt6 UI
 
 import sys
 import os
+import io
 import threading
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject
 from PyQt6.QtGui import QFont, QColor, QPalette
 
 # 자동화 모듈
-from iams_automation import parse_naver_pdf, IAMSAutomation
+from iams_automation import parse_receipt_pdf, IAMSAutomation
 
 
 # ─────────────────────────────────────────
@@ -40,7 +41,7 @@ class ParseWorker(QObject):
         for pdf_file in Path(self.folder).glob("*.pdf"):
             self.log.emit(f"파싱 중: {pdf_file.name}")
             try:
-                data = parse_naver_pdf(str(pdf_file))
+                data = parse_receipt_pdf(str(pdf_file))
                 if data["items"]:
                     results.append(data)
                     self.log.emit(f"  ✅ {data['total_amount']:,}원 / {len(data['items'])}개 품목")
@@ -62,24 +63,24 @@ class LLMWorker(QObject):
         self.item_row_map = item_row_map  # [(pdf_idx, item_idx), ...]
 
     def run(self):
-        from iams_automation import _summarize_text, make_summary
+        from iams_automation import make_summary, _summarize_text
 
         for row, (pdf_idx, item_idx) in enumerate(self.item_row_map):
             d = self.pdf_list[pdf_idx]
             item = d["items"][item_idx]
 
-            # 품명 요약 → col 4
-            name = _summarize_text(item["name"], max_len=15, mode="name")
+            # 품명 전체 원문 → col 4
+            name = item["name"]
             item["_name_edited"] = name
             self.cell_updated.emit(row, 4, name)
 
-            # 규격 요약 → col 5
+            # 규격 → col 5: 원문 있으면 사용, 없거나 무의미하면 품명에서 LLM 추출
             raw_spec = item.get("spec", "")
             meaningless = ["약관", "동의", "필수", "조건부", "무료", "선택없음"]
             if not raw_spec or any(w in raw_spec for w in meaningless):
-                spec = _summarize_text(item["name"], max_len=15, mode="spec")
+                spec = _summarize_text(name, max_len=15, mode="spec", context=name)
             else:
-                spec = _summarize_text(raw_spec, max_len=15, mode="spec")
+                spec = raw_spec
             item["_spec_edited"] = spec
             self.cell_updated.emit(row, 5, spec)
 
@@ -94,100 +95,104 @@ class LLMWorker(QObject):
 
 class AutomationWorker(QObject):
     """IAMS 자동화 워커"""
-    log      = pyqtSignal(str)
-    progress = pyqtSignal(int, int)   # (현재, 전체)
-    finished = pyqtSignal(int, int)   # (성공, 실패)
-    error    = pyqtSignal(str)
+    log         = pyqtSignal(str)
+    progress    = pyqtSignal(int, int)
+    finished    = pyqtSignal(int, int)
+    error       = pyqtSignal(str)
+    login_ready = pyqtSignal()
 
-    def __init__(self, pdf_list: list):
+    def __init__(self, pdf_list: list, row_count: int = 100):
         super().__init__()
-        self.pdf_list = pdf_list
-        self._stop = False
+        self.pdf_list     = pdf_list
+        self.row_count    = row_count
+        self._stop        = False
+        self._start_event = threading.Event()
+
+    def signal_start(self):
+        self._start_event.set()
 
     def stop(self):
         self._stop = True
+        self._start_event.set()
+        if hasattr(self, 'recover_wait'):
+            self.recover_wait.set()
+
+    CDP_URL = "http://localhost:9222"
+    CHROME_PATHS = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    CHROME_USER_DATA = r"C:/ChromeTEMP"
 
     def run(self):
         from playwright.sync_api import sync_playwright
+        from pathlib import Path
+        from datetime import datetime
+        import subprocess
+        import time as t
 
         success, fail = 0, 0
-        total = len(self.pdf_list)
 
         with sync_playwright() as p:
-            # 기존 Chrome(디버그 포트)에 연결
+            # ── Chrome 연결: 기존 CDP 세션 재사용 or 신규 실행 ──
+            browser = None
             try:
-                browser = p.chromium.connect_over_cdp("http://127.0.0.1:9222")
-                context = browser.contexts[0]
-
-                # IAMS 탭 찾기 - iacportal.knu.ac.kr 우선
-                page = None
-                for tab in context.pages:
-                    if "iacportal.knu.ac.kr" in tab.url:
-                        page = tab
+                browser = p.chromium.connect_over_cdp(self.CDP_URL)
+                self.log.emit("✅ 기존 Chrome에 연결했습니다.")
+            except Exception:
+                self.log.emit("Chrome 실행 중...")
+                chrome_exe = next(
+                    (c for c in self.CHROME_PATHS if Path(c).exists()), None
+                )
+                if not chrome_exe:
+                    self.log.emit("❌ Chrome 설치 경로를 찾을 수 없습니다.")
+                    self.finished.emit(0, 0)
+                    return
+                subprocess.Popen([
+                    chrome_exe,
+                    f"--remote-debugging-port=9222",
+                    f"--user-data-dir={self.CHROME_USER_DATA}",
+                ])
+                for _ in range(20):
+                    t.sleep(0.5)
+                    try:
+                        browser = p.chromium.connect_over_cdp(self.CDP_URL)
                         break
-                # 없으면 iams.knu.ac.kr 탭
-                if page is None:
-                    for tab in context.pages:
-                        if "iams.knu.ac.kr" in tab.url and "main" not in tab.url:
-                            page = tab
-                            break
-                # 그래도 없으면 첫 번째 탭
-                if page is None:
-                    page = context.pages[0]
+                    except Exception:
+                        pass
+                if browser is None:
+                    self.log.emit("❌ Chrome 연결 실패 (10초 타임아웃)")
+                    self.finished.emit(0, 0)
+                    return
+                self.log.emit("✅ Chrome을 실행하고 연결했습니다.")
 
-                self.log.emit(f"✅ Chrome 연결 성공")
-                self.log.emit(f"현재 페이지: {page.url}")
-            except Exception as e:
-                self.log.emit(f"❌ Chrome 연결 실패: {e}")
-                self.log.emit("Chrome을 아래 명령으로 실행했는지 확인하세요:")
-                self.log.emit("  Mac: open -a 'Google Chrome' --args --remote-debugging-port=9222")
-                self.log.emit("  Win: chrome.exe --remote-debugging-port=9222")
+            # ── IAMS 탭 찾기, 없으면 새 탭으로 이동 ──
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            page = next(
+                (tab for tab in context.pages if "iams.knu.ac.kr" in tab.url),
+                None
+            )
+            if page is None:
+                page = context.new_page()
+                page.goto("https://iams.knu.ac.kr/")
+
+            self.log.emit("IAMS에 로그인 후 카드목록 화면으로 이동하세요.")
+            self.log.emit("[자동등록] 버튼을 누르면 시작합니다.")
+            self.login_ready.emit()
+
+            self._start_event.wait()
+            if self._stop:
                 self.finished.emit(0, 0)
                 return
 
+            t.sleep(1.0)
+            total = len(self.pdf_list)
+            self.log.emit("\n자동화 시작!")
+            self.log.emit("=" * 40)
+
+            bot = IAMSAutomation(row_count=self.row_count)
+
             try:
-                self.log.emit("IAMS 카드사용목록조회 화면으로 이동 후 [준비 완료]를 누르세요.")
-
-                self._ready = threading.Event()
-                self.ready_wait = self._ready
-                self._ready.wait()
-
-                if self._stop:
-                    self.log.emit("중단되었습니다.")
-                    return
-
-                # 준비 완료 시점의 활성 탭으로 교체
-                import time as t
-                t.sleep(1.0)
-                for tab in context.pages:
-                    if "iacportal.knu.ac.kr" in tab.url:
-                        page = tab
-                        self.log.emit(f"카드목록 탭 확인: {page.url}")
-                        break
-                t.sleep(1.0)
-
-                # 디버그: 실제 페이지 금액 목록 확인
-                try:
-                    amounts = page.evaluate("""
-                        () => {
-                            const grid = document.getElementById('mf_tac_layout_contents_MRG0201_body_grd_list_body_tbody');
-                            if (!grid) return ['grid not found'];
-                            const rows = grid.querySelectorAll('tr[data-tr-id]:not([style*="display: none"])');
-                            return Array.from(rows).map(r => {
-                                const cell = r.querySelector('td[col_id="PUCHAS_AMT"] nobr');
-                                return cell ? cell.innerText.trim() : null;
-                            }).filter(v => v);
-                        }
-                    """)
-                    self.log.emit(f"카드목록 금액: {amounts}")
-                except Exception as e:
-                    self.log.emit(f"금액 목록 확인 실패: {e}")
-
-                self.log.emit("\n자동화 시작!")
-                self.log.emit("=" * 40)
-
-                bot = IAMSAutomation()
-
                 for i, pdf_data in enumerate(self.pdf_list):
                     if self._stop:
                         self.log.emit("사용자에 의해 중단되었습니다.")
@@ -196,25 +201,36 @@ class AutomationWorker(QObject):
                     self.progress.emit(i + 1, total)
                     self.log.emit(f"\n[{i+1}/{total}] {pdf_data['total_amount']:,}원")
 
+                    buf = io.StringIO()
+                    old_stdout = sys.stdout
+                    sys.stdout = buf
                     try:
                         bot._process_one(page, pdf_data)
-                        self.log.emit(f"  ✅ 완료")
+                        sys.stdout = old_stdout
+                        for line in buf.getvalue().splitlines():
+                            if line.strip():
+                                self.log.emit(line)
+                        self.log.emit("  ✅ 완료")
                         success += 1
+                        src = Path(pdf_data["pdf_path"])
+                        dest_dir = src.parent / f"등록완료_{datetime.now().strftime('%y%m')}"
+                        dest_dir.mkdir(exist_ok=True)
+                        src.rename(dest_dir / src.name)
                     except Exception as e:
+                        sys.stdout = old_stdout
+                        for line in buf.getvalue().splitlines():
+                            if line.strip():
+                                self.log.emit(line)
                         self.log.emit(f"  ❌ 실패: {e}")
                         fail += 1
                         self._recover = threading.Event()
                         self.recover_wait = self._recover
-                        self.log.emit("  카드목록으로 돌아간 후 [계속] 버튼을 누르세요.")
+                        self.log.emit("  카드목록으로 돌아간 후 [자동등록] 버튼을 누르세요.")
                         self.error.emit("recover")
                         self._recover.wait()
-                        # 복구 후 페이지 안정화 대기
-                        import time as t
                         t.sleep(2.0)
-
             finally:
                 self.finished.emit(success, fail)
-                browser.close()
 
 
 
@@ -302,19 +318,13 @@ class ItemEditDialog(QDialog):
         layout.addLayout(btn_row)
 
     def _populate(self):
-        from iams_automation import _summarize_text
-
         rows = []
         for d in self.pdf_list:
             for i, item in enumerate(d["items"]):
-                name = _summarize_text(item["name"], max_len=15, mode="name")
+                name = item.get("_name_edited") or item["name"]
                 raw_spec = item.get("spec", "")
                 meaningless = ["약관", "동의", "필수", "조건부", "무료", "선택없음"]
-                if not raw_spec or any(w in raw_spec for w in meaningless):
-                    spec_source = item["name"]
-                else:
-                    spec_source = raw_spec
-                spec = _summarize_text(spec_source, max_len=15, mode="spec")
+                spec = item.get("_spec_edited") or ("" if (not raw_spec or any(w in raw_spec for w in meaningless)) else raw_spec)
                 rows.append((d, i, name, spec))
 
         self.edit_table.setRowCount(len(rows))
@@ -365,9 +375,11 @@ class ItemEditDialog(QDialog):
 class IAMSApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.pdf_list = []          # 파싱된 PDF 데이터
+        self.pdf_list = []
         self.automation_worker = None
         self.automation_thread = None
+        self._recovery_mode = False
+        self._chrome_ready = False
         self._setup_ui()
 
     def _setup_ui(self):
@@ -461,6 +473,23 @@ class IAMSApp(QMainWindow):
         folder_row.addWidget(self.btn_parse)
         layout.addLayout(folder_row)
 
+        # ── 카드목록 행 수 ──
+        row_count_row = QHBoxLayout()
+        row_count_label = QLabel("카드목록 행 수")
+        row_count_label.setFixedWidth(100)
+        row_count_label.setStyleSheet("color: #a6adc8; font-size: 13px;")
+        self.row_count_input = QLineEdit()
+        self.row_count_input.setFixedWidth(70)
+        self.row_count_input.setText("100")
+        self.row_count_input.setPlaceholderText("100")
+        row_count_hint = QLabel("(스크롤 범위 — IAMS 카드목록에 보이는 전체 행 수 입력)")
+        row_count_hint.setStyleSheet("color: #585b70; font-size: 11px;")
+        row_count_row.addWidget(row_count_label)
+        row_count_row.addWidget(self.row_count_input)
+        row_count_row.addWidget(row_count_hint)
+        row_count_row.addStretch()
+        layout.addLayout(row_count_row)
+
         # ── 파싱 결과 테이블 ──
         table_label = QLabel("등록 목록  (품명·규격 더블클릭으로 수정 가능)")
         table_label.setStyleSheet("color: #a6adc8; font-size: 12px; font-weight: bold;")
@@ -506,7 +535,7 @@ class IAMSApp(QMainWindow):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
 
-        self.btn_start = QPushButton("▶  자동등록 시작")
+        self.btn_start = QPushButton("🔐  로그인")
         self.btn_start.setFixedHeight(40)
         self.btn_start.setStyleSheet("""
             QPushButton {
@@ -517,10 +546,10 @@ class IAMSApp(QMainWindow):
             QPushButton:hover   { background: #b4befe; }
             QPushButton:disabled { background: #313244; color: #585b70; }
         """)
-        self.btn_start.setEnabled(False)
-        self.btn_start.clicked.connect(self._run_automation)
+        self.btn_start.setEnabled(True)
+        self.btn_start.clicked.connect(self._run_login)
 
-        self.btn_ready = QPushButton("✅  준비 완료")
+        self.btn_ready = QPushButton("▶  자동등록")
         self.btn_ready.setFixedHeight(40)
         self.btn_ready.setFixedWidth(130)
         self.btn_ready.setStyleSheet("""
@@ -532,7 +561,7 @@ class IAMSApp(QMainWindow):
             QPushButton:disabled { background: #313244; color: #585b70; }
         """)
         self.btn_ready.setEnabled(False)
-        self.btn_ready.clicked.connect(self._on_ready)
+        self.btn_ready.clicked.connect(self._on_btn_start)
 
         self.btn_stop = QPushButton("✕  중단")
         self.btn_stop.setFixedHeight(40)
@@ -571,7 +600,6 @@ class IAMSApp(QMainWindow):
         self.table.setRowCount(0)
         self.pdf_list = []
         self.btn_parse.setEnabled(False)
-        self.btn_start.setEnabled(False)
         self._log("파싱 시작...")
 
         self._parse_thread = QThread()
@@ -669,7 +697,6 @@ class IAMSApp(QMainWindow):
         self.table.blockSignals(False)
 
         self._log(f"\n총 {len(results)}건 파싱 완료. 품명/규격 요약 중...")
-        self.btn_start.setEnabled(False)
 
         # LLMWorker 시작
         self._llm_thread = QThread()
@@ -692,7 +719,11 @@ class IAMSApp(QMainWindow):
         """LLM 요약 전체 완료"""
         self._llm_thread.quit()
         self._log("품명/규격 요약 완료. 확인 후 등록하세요.")
-        self.btn_start.setEnabled(True)
+        if not (self.automation_thread and self.automation_thread.isRunning()):
+            self.btn_start.setEnabled(True)
+        if self._chrome_ready:
+            self.btn_ready.setEnabled(True)
+            self.btn_ready.setText("▶  자동등록")
 
     def _on_item_changed(self, item):
         """품목 테이블 편집 시 pdf_list에 즉시 반영"""
@@ -710,8 +741,43 @@ class IAMSApp(QMainWindow):
         elif col == 6:
             self.pdf_list[pdf_idx]["summary"] = item.text()
 
-    def _run_automation(self):
-        # 체크된 항목만 선택 (첫 번째 품목 행의 체크박스 기준)
+    def _run_login(self):
+        """로그인 버튼: Chrome 실행 후 로그인 대기 (PDF 파싱과 무관)"""
+        self.btn_start.setEnabled(False)
+        self.btn_ready.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+        self._chrome_ready = False
+        self._recovery_mode = False
+
+        self._log("\nChrome 실행 중...")
+
+        rc_text = self.row_count_input.text().strip()
+        row_count = int(rc_text) if rc_text.isdigit() and int(rc_text) > 0 else 100
+
+        self.automation_thread = QThread()
+        self.automation_worker = AutomationWorker([], row_count=row_count)
+        self.automation_worker.moveToThread(self.automation_thread)
+        self.automation_thread.started.connect(self.automation_worker.run)
+        self.automation_worker.log.connect(self._log)
+        self.automation_worker.progress.connect(self._on_progress)
+        self.automation_worker.finished.connect(self._on_automation_done)
+        self.automation_worker.error.connect(self._on_automation_error)
+        self.automation_worker.login_ready.connect(self._on_login_ready)
+        self.automation_thread.start()
+
+    def _on_login_ready(self):
+        """Chrome 열림 → PDF 파싱 완료 여부에 따라 자동등록 활성화"""
+        self._chrome_ready = True
+        self._recovery_mode = False
+        if self.pdf_list:
+            self.btn_ready.setEnabled(True)
+            self.btn_ready.setText("▶  자동등록")
+        else:
+            self._log("파싱 완료 후 [자동등록] 버튼이 활성화됩니다.")
+
+    def _get_selected(self) -> list:
         selected = []
         selected_indices = set()
         for row in range(self.table.rowCount()):
@@ -725,48 +791,32 @@ class IAMSApp(QMainWindow):
                     if pdf_idx not in selected_indices:
                         selected_indices.add(pdf_idx)
                         selected.append(self.pdf_list[pdf_idx])
+        return selected
 
-        if not selected:
-            QMessageBox.warning(self, "선택 없음", "등록할 항목을 하나 이상 선택하세요.")
+    def _on_btn_start(self):
+        """자동등록 / 계속 버튼"""
+        if not self.automation_worker:
             return
-
-        self.btn_start.setEnabled(False)
-        self.btn_parse.setEnabled(False)
-        self.btn_stop.setEnabled(True)
-        self.btn_ready.setEnabled(True)
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setMaximum(len(selected))
-        self.progress_bar.setValue(0)
-
-        self._log(f"\n{len(selected)}건 자동등록 준비 중...")
-
-        self.automation_thread = QThread()
-        self.automation_worker = AutomationWorker(selected)
-        self.automation_worker.moveToThread(self.automation_thread)
-        self.automation_thread.started.connect(self.automation_worker.run)
-        self.automation_worker.log.connect(self._log)
-        self.automation_worker.progress.connect(self._on_progress)
-        self.automation_worker.finished.connect(self._on_automation_done)
-        self.automation_worker.error.connect(self._on_automation_error)
-        self.automation_thread.start()
-
-    def _on_ready(self):
-        """로그인 완료 / 계속 버튼"""
-        if self.automation_worker:
+        if self._recovery_mode:
             if hasattr(self.automation_worker, 'recover_wait'):
                 self.automation_worker.recover_wait.set()
                 delattr(self.automation_worker, 'recover_wait')
-            elif hasattr(self.automation_worker, 'ready_wait'):
-                self.automation_worker.ready_wait.set()
-                self.btn_ready.setEnabled(False)
+            self._recovery_mode = False
+            self.btn_ready.setText("▶  자동등록")
+            self.btn_ready.setEnabled(False)
+        else:
+            selected = self._get_selected()
+            if not selected:
+                QMessageBox.warning(self, "선택 없음", "등록할 항목을 하나 이상 선택하세요.")
+                return
+            self.automation_worker.pdf_list = selected
+            self.progress_bar.setMaximum(len(selected))
+            self.automation_worker.signal_start()
+            self.btn_ready.setEnabled(False)
 
     def _on_stop(self):
         if self.automation_worker:
             self.automation_worker.stop()
-            if hasattr(self.automation_worker, 'ready_wait'):
-                self.automation_worker.ready_wait.set()
-            if hasattr(self.automation_worker, 'recover_wait'):
-                self.automation_worker.recover_wait.set()
         self._log("중단 요청...")
         self.btn_stop.setEnabled(False)
 
@@ -777,18 +827,20 @@ class IAMSApp(QMainWindow):
     def _on_automation_done(self, success: int, fail: int):
         self.automation_thread.quit()
         self.btn_start.setEnabled(True)
+        self.btn_ready.setEnabled(False)
         self.btn_parse.setEnabled(True)
         self.btn_stop.setEnabled(False)
-        self.btn_ready.setEnabled(False)
+        self._recovery_mode = False
+        self._chrome_ready = False
         self.progress_label.setText(f"완료: {success}건 성공 / {fail}건 실패")
         self._log(f"\n{'='*40}")
         self._log(f"✅ 완료: {success}건 성공 / {fail}건 실패")
 
     def _on_automation_error(self, msg: str):
-        """실패 복구 대기 상태"""
         if msg == "recover":
-            self.btn_ready.setEnabled(True)
+            self._recovery_mode = True
             self.btn_ready.setText("▶  계속")
+            self.btn_ready.setEnabled(True)
 
     def _log(self, msg: str):
         self.log_box.append(msg)

@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pip install *)",
+      "Bash(python -c ' *)",
+      "Bash(python -W ignore -c ' *)",
+      "Bash(python -c \"import sys; data=sys.stdin.read\\(\\); lines=[l for l in data.split\\('\\\\n'\\) if 'FontBBox' not in l]; print\\('\\\\n'.join\\(lines\\)\\)\")"
+    ]
+  }
+}
